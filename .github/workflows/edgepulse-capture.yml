@@ -1,0 +1,82 @@
+name: EdgePulse screenshot capture
+on:
+  push:
+    branches: [edgepulse-screen-capture]
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d60b4544722178a41c5270f2383a0914c7c29c1d
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+      - name: Build pinned revision
+        run: gradle :app:assembleDebug --stacktrace
+      - name: Allow emulator acceleration
+        run: sudo chmod a+rw /dev/kvm
+      - name: Write screen capture script
+        run: |
+          cat > /tmp/edgepulse-capture.py <<'PY'
+          import subprocess as sp, pathlib, re, time, xml.etree.ElementTree as ET
+          out=pathlib.Path('screenshots'); out.mkdir(exist_ok=True)
+          def adb(*args): return sp.check_output(['adb',*map(str,args)])
+          def view():
+              adb('shell','uiautomator','dump','/sdcard/window.xml')
+              return ET.fromstring(adb('exec-out','cat','/sdcard/window.xml'))
+          def save(name):
+              time.sleep(.6); ui=view(); (out/(name+'.xml')).write_bytes(ET.tostring(ui)); (out/(name+'.png')).write_bytes(adb('exec-out','screencap','-p'))
+          def tap(*labels):
+              for node in view().iter('node'):
+                  a=node.attrib
+                  if any(s.casefold() in [a.get('text','').casefold(),a.get('content-desc','').casefold()] for s in labels):
+                      x,y,r,b=map(int,re.findall(r'\d+',a['bounds'])); adb('shell','input','tap',(x+r)//2,(y+b)//2); time.sleep(.7); return True
+              return False
+          def scroll(): adb('shell','input','swipe',495,1450,495,530,550); time.sleep(.5)
+          def top():
+              for i in range(7): adb('shell','input','swipe',495,530,495,1490,220)
+          def overview(label,count):
+              if not tap(label,label+' Screen','LOG Screen' if label=='LOGS' else label): return
+              top(); save(label+'-01')
+              for i in range(2,count+1): scroll(); save(label+'-'+str(i).zfill(2))
+          apk=next(pathlib.Path('app/build/outputs/apk/debug').glob('*.apk'))
+          adb('install','-g',apk); pkg=adb('shell','pm','list','packages','-3').decode().split('package:')[-1].strip(); adb('shell','monkey','-p',pkg,'1'); time.sleep(6); save('launch')
+          overview('DATA',5); top()
+          if tap('CSV'): save('format-menu'); adb('shell','input','keyevent',4)
+          if tap('START','Trigger Logging'): time.sleep(4); save('session-active'); tap('STOP','Trigger Logging')
+          overview('LOGS',8); overview('CONFIG',12); top()
+          for i in range(13):
+              if tap('Definition Info'): save('metric-definition'); adb('shell','input','keyevent',4); break
+              scroll()
+          top()
+          for i in range(12):
+              if tap('SAVE SELECTION AS TEMPLATE'): save('template-dialog'); adb('shell','input','keyevent',4); break
+              scroll()
+          PY
+      - name: Run application and capture screens
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          profile: pixel_2
+          disable-animations: true
+          script: |
+            adb shell wm size 1080x1920
+            adb shell wm density 420
+            python /tmp/edgepulse-capture.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: EdgePulse-d60b454-screenshots
+          path: screenshots/
+          retention-days: 7
+          if-no-files-found: warn
