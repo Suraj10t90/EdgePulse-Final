@@ -16,20 +16,29 @@ import android.os.StatFs
 import android.telephony.*
 import androidx.core.content.ContextCompat
 import com.example.data.TelemetryLog
+import android.net.Network
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.ConnectException
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 data class LiveTelemetryState(
@@ -44,6 +53,11 @@ class TelemetryMonitor(private val context: Context) {
     private val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
     private val prefs = context.getSharedPreferences("edgepulse_prefs", Context.MODE_PRIVATE)
+
+    // Thread-safety locks for concurrent telemetry sampling
+    private val speedLock = Any()
+    private val cpuLock = Any()
+    private val saLock = Any()
 
     // Speed tracking state
     private var lastRxBytes = TrafficStats.getTotalRxBytes()
@@ -82,33 +96,56 @@ class TelemetryMonitor(private val context: Context) {
         clearLatencyHistory()
     }
 
-    fun startMonitoring(intervalMs: Long = 2000): Flow<LiveTelemetryState> = flow {
-        while (true) {
-            val reading = gatherTelemetry()
-            emit(reading)
-            delay(intervalMs)
+    fun startMonitoring(intervalMs: Long = 2000): Flow<LiveTelemetryState> = channelFlow {
+        val safeIntervalMs = intervalMs.coerceAtLeast(100L)
+        val pendingSamples = Channel<Deferred<LiveTelemetryState>>(capacity = 4)
+
+        val tickerJob = launch(Dispatchers.IO) {
+            var nextTickNs = System.nanoTime()
+            while (isActive) {
+                val sampleDeferred = async(Dispatchers.IO) {
+                    gatherTelemetry()
+                }
+                val sent = pendingSamples.trySend(sampleDeferred)
+                if (!sent.isSuccess) {
+                    sampleDeferred.cancel()
+                }
+
+                nextTickNs += safeIntervalMs * 1_000_000L
+                val remainingMs = (nextTickNs - System.nanoTime()) / 1_000_000L
+                if (remainingMs > 0L) {
+                    delay(remainingMs)
+                } else if (-remainingMs > safeIntervalMs) {
+                    nextTickNs = System.nanoTime()
+                }
+            }
+        }
+
+        try {
+            for (deferred in pendingSamples) {
+                val reading = deferred.await()
+                send(reading)
+            }
+        } finally {
+            tickerJob.cancel()
+            pendingSamples.close()
         }
     }.flowOn(Dispatchers.IO)
 
-    private suspend fun gatherTelemetry(): LiveTelemetryState {
+    private suspend fun gatherTelemetry(): LiveTelemetryState = coroutineScope {
         // 1. Connection Type
         val connectionType = getConnectionType()
 
-        // 2. Hardware Signal metrics (Real query only - strictly null if unmeasured)
-        val signalInfo = runCatching { getRealCellularSignal() }.getOrNull()
-        val finalSignal = signalInfo
+        // 2. Run independent hardware/network telemetry queries concurrently
+        val signalDeferred = async { runCatching { getRealCellularSignal() }.getOrNull() }
+        val latencyDeferred = async { measureLatencyMetrics() }
+        val cpuDeferred = async { getRealCpuUtilization() }
+        val ipDeferred = async { getIPAddress() }
 
-        // 3. Network speed (Real calculated overhead)
+        // 3. Network speed & system stats
         val speed = measureRxTxSpeed()
+        val (batteryLevel, batteryTemp) = getBatteryStats()
 
-        // 4. Ping, Jitter, RTT (Configurable N6 / target IP:Port TCP or ICMP queries)
-        val latencyInfo = measureLatencyMetrics()
-
-        // 5. System stats
-        val batteryLevel = getBatteryLevel()
-        val batteryTemp = getBatteryTemperature()
-        val ipAddress = getIPAddress()
-        
         val memInfo = ActivityManager.MemoryInfo()
         activityManager.getMemoryInfo(memInfo)
         val ramTotal = memInfo.totalMem / (1024 * 1024)
@@ -118,7 +155,10 @@ class TelemetryMonitor(private val context: Context) {
         val storageTotal = (statFs.blockCountLong * statFs.blockSizeLong) / (1024 * 1024)
         val storageUsed = ((statFs.blockCountLong - statFs.availableBlocksLong) * statFs.blockSizeLong) / (1024 * 1024)
 
-        val cpuUtil = getRealCpuUtilization()
+        val finalSignal = signalDeferred.await()
+        val latencyInfo = latencyDeferred.await()
+        val cpuUtil = cpuDeferred.await()
+        val ipAddress = ipDeferred.await()
         val gpuUtil: Double? = null
 
         val is5G = connectionType == "5G" || connectionType == "5G NR"
@@ -147,22 +187,24 @@ class TelemetryMonitor(private val context: Context) {
         }
 
         val rawIsSa = finalSignal?.isSa
-        val ssSa = if (is5G) {
-            if (rawIsSa != lastDetectedIsSa) {
-                lastDetectedIsSa = rawIsSa
-                consecutiveIsSaCount = 1
+        val ssSa = synchronized(saLock) {
+            if (is5G) {
+                if (rawIsSa != lastDetectedIsSa) {
+                    lastDetectedIsSa = rawIsSa
+                    consecutiveIsSaCount = 1
+                } else {
+                    consecutiveIsSaCount++
+                }
+                if (consecutiveIsSaCount >= 3) {
+                    stableIsSa = rawIsSa
+                }
+                stableIsSa ?: rawIsSa
             } else {
-                consecutiveIsSaCount++
+                stableIsSa = null
+                lastDetectedIsSa = null
+                consecutiveIsSaCount = 0
+                null
             }
-            if (consecutiveIsSaCount >= 3) {
-                stableIsSa = rawIsSa
-            }
-            stableIsSa ?: rawIsSa
-        } else {
-            stableIsSa = null
-            lastDetectedIsSa = null
-            consecutiveIsSaCount = 0
-            null
         }
 
         val bNum = when {
@@ -189,7 +231,7 @@ class TelemetryMonitor(private val context: Context) {
         }
 
         val bwpVal: String? = null
-        val rssiVal = getRealRssi(signalInfo, isWifi)
+        val rssiVal = getRealRssi(finalSignal, isWifi)
 
         val log = TelemetryLog(
             connectionType = connectionType,
@@ -231,7 +273,7 @@ class TelemetryMonitor(private val context: Context) {
             gpuUtil = gpuUtil
         )
 
-        return LiveTelemetryState(
+        LiveTelemetryState(
             current = log,
             isSimulatedCellular = false,
             isInternetReachable = latencyInfo.isReachable
@@ -477,7 +519,7 @@ class TelemetryMonitor(private val context: Context) {
         }
     }
 
-    private fun getRealCpuUtilization(): Double? {
+    private fun getRealCpuUtilization(): Double? = synchronized(cpuLock) {
         return try {
             val reader = java.io.RandomAccessFile("/proc/stat", "r")
             val load = reader.readLine()
@@ -510,7 +552,7 @@ class TelemetryMonitor(private val context: Context) {
 
     private data class SpeedData(val dlSpeed: Double, val ulSpeed: Double, val throughput: Double)
 
-    private fun measureRxTxSpeed(): SpeedData {
+    private fun measureRxTxSpeed(): SpeedData = synchronized(speedLock) {
         val now = System.currentTimeMillis()
         val currentRx = TrafficStats.getTotalRxBytes()
         val currentTx = TrafficStats.getTotalTxBytes()
@@ -565,6 +607,61 @@ class TelemetryMonitor(private val context: Context) {
         val probedIp: String?
     )
 
+    private fun findMatchingLocalNetwork(targetAddress: InetAddress): Network? {
+        if (targetAddress !is Inet4Address) return null
+        val targetBytes = targetAddress.address
+        val targetInt = ((targetBytes[0].toInt() and 0xFF) shl 24) or
+            ((targetBytes[1].toInt() and 0xFF) shl 16) or
+            ((targetBytes[2].toInt() and 0xFF) shl 8) or
+            (targetBytes[3].toInt() and 0xFF)
+
+        return try {
+            @Suppress("DEPRECATION")
+            val networks = connectivityManager.allNetworks
+            for (network in networks) {
+                val caps = connectivityManager.getNetworkCapabilities(network) ?: continue
+                // Skip cellular so 5G/LTE N6 tests use standard active cellular routing
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) continue
+                val lp = connectivityManager.getLinkProperties(network) ?: continue
+                for (linkAddr in lp.linkAddresses) {
+                    val addr = linkAddr.address
+                    if (addr is Inet4Address) {
+                        val b = addr.address
+                        val addrInt = ((b[0].toInt() and 0xFF) shl 24) or
+                            ((b[1].toInt() and 0xFF) shl 16) or
+                            ((b[2].toInt() and 0xFF) shl 8) or
+                            (b[3].toInt() and 0xFF)
+                        val prefixLen = linkAddr.prefixLength.coerceIn(0, 32)
+                        val mask = if (prefixLen == 0) 0 else (-1 shl (32 - prefixLen))
+                        if ((addrInt and mask) == (targetInt and mask)) {
+                            return network
+                        }
+                    }
+                }
+            }
+            null
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun isConnectionRefused(e: Throwable): Boolean {
+        var curr: Throwable? = e
+        while (curr != null) {
+            if (curr is android.system.ErrnoException && curr.errno == android.system.OsConstants.ECONNREFUSED) {
+                return true
+            }
+            val msg = curr.message ?: ""
+            if (msg.contains("ECONNREFUSED", ignoreCase = true) ||
+                msg.contains("Connection refused", ignoreCase = true)
+            ) {
+                return true
+            }
+            curr = curr.cause
+        }
+        return false
+    }
+
     suspend fun probeTcpLatency(targetIp: String, targetPort: Int, timeoutMs: Int): Pair<Double?, String> = withContext(Dispatchers.IO) {
         val targetAddress: InetAddress = try {
             InetAddress.getByName(targetIp)
@@ -573,27 +670,51 @@ class TelemetryMonitor(private val context: Context) {
         }
 
         val endpoint = InetSocketAddress(targetAddress, targetPort)
-        val socket = Socket()
-        socket.tcpNoDelay = true
-        socket.reuseAddress = true
+        val localNet = findMatchingLocalNetwork(targetAddress)
+        val socket = try {
+            localNet?.socketFactory?.createSocket() ?: Socket()
+        } catch (e: Exception) {
+            Socket()
+        }
+        try {
+            socket.tcpNoDelay = true
+            socket.reuseAddress = true
+        } catch (_: Exception) {}
+
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+            try {
+                socket.close()
+            } catch (_: Exception) {}
+        }
+
         var rttMs: Double? = null
         var statusStr = "$targetIp:$targetPort"
+        var startNano = 0L
         try {
-            // Measure precise TCP SYN -> TCP SYN-ACK round-trip time without socket allocation or teardown overhead
-            val startNano = System.nanoTime()
+            // Measure precise TCP wire round-trip time without socket allocation or teardown overhead
+            startNano = System.nanoTime()
             socket.connect(endpoint, timeoutMs)
             val endNano = System.nanoTime()
             rttMs = (endNano - startNano) / 1_000_000.0
+            statusStr = "$targetIp:$targetPort (SYN-ACK)"
         } catch (e: SocketTimeoutException) {
             statusStr = "$targetIp:$targetPort (Timeout > ${timeoutMs}ms)"
         } catch (e: ConnectException) {
-            statusStr = "$targetIp:$targetPort (Refused/RST)"
+            val endNano = System.nanoTime()
+            if (isConnectionRefused(e)) {
+                // Target host received TCP SYN and actively replied with TCP RST, ACK!
+                rttMs = (endNano - startNano) / 1_000_000.0
+                statusStr = "$targetIp:$targetPort (TCP RST)"
+            } else {
+                statusStr = "$targetIp:$targetPort (Unreachable)"
+            }
         } catch (e: Exception) {
             statusStr = "$targetIp:$targetPort (${e.javaClass.simpleName})"
         } finally {
+            cancelHandle?.dispose()
             try {
                 socket.close()
-            } catch (ignored: Exception) {}
+            } catch (_: Exception) {}
         }
         Pair(rttMs, statusStr)
     }
@@ -602,8 +723,14 @@ class TelemetryMonitor(private val context: Context) {
         val timeoutSec = (timeoutMs / 1000).coerceAtLeast(1)
         var rttMs: Double? = null
         var statusStr = "$targetIp (ICMP)"
+        var process: Process? = null
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+            try {
+                process?.destroy()
+            } catch (_: Exception) {}
+        }
         try {
-            val process = ProcessBuilder("/system/bin/ping", "-c", "1", "-W", "$timeoutSec", targetIp)
+            process = ProcessBuilder("/system/bin/ping", "-c", "1", "-W", "$timeoutSec", targetIp)
                 .redirectErrorStream(true)
                 .start()
             val reader = process.inputStream.bufferedReader()
@@ -619,6 +746,11 @@ class TelemetryMonitor(private val context: Context) {
             }
         } catch (e: Exception) {
             statusStr = "$targetIp (ICMP Err)"
+        } finally {
+            cancelHandle?.dispose()
+            try {
+                process?.destroy()
+            } catch (_: Exception) {}
         }
         Pair(rttMs, statusStr)
     }
@@ -629,23 +761,13 @@ class TelemetryMonitor(private val context: Context) {
         val timeoutMs = prefs.getInt("latency_timeout_ms", 1000).coerceIn(100, 10000)
         val probeMode = prefs.getString("latency_probe_mode", "TCP_SYN") ?: "TCP_SYN"
 
-        val testRtts = mutableListOf<Double>()
-        var lastStatus: String = "$ip:$port"
-
-        for (i in 0 until 2) {
-            val (rtt, status) = if (probeMode == "ICMP" || port <= 0) {
-                probeIcmpLatency(ip, timeoutMs)
-            } else {
-                probeTcpLatency(ip, port, timeoutMs)
-            }
-            lastStatus = status
-            if (rtt != null && rtt > 0.01) {
-                testRtts.add(rtt)
-            }
-            if (i == 0) delay(25)
+        val (rtt, lastStatus) = if (probeMode == "ICMP" || port <= 0) {
+            probeIcmpLatency(ip, timeoutMs)
+        } else {
+            probeTcpLatency(ip, port, timeoutMs)
         }
 
-        if (testRtts.isEmpty()) {
+        if (rtt == null || rtt <= 0.0) {
             return@withContext LatencyData(
                 ping = null,
                 jitter = null,
@@ -657,21 +779,22 @@ class TelemetryMonitor(private val context: Context) {
             )
         }
 
+        val historySnap: List<Double>
         synchronized(rttHistory) {
-            rttHistory.addAll(testRtts)
+            rttHistory.add(rtt)
             while (rttHistory.size > maxHistorySize) {
                 rttHistory.removeAt(0)
             }
+            historySnap = rttHistory.toList()
         }
 
-        val sortedHistory = synchronized(rttHistory) { rttHistory.sorted() }
-        val currentPing = testRtts.last()
+        val sortedHistory = historySnap.sorted()
+        val currentPing = rtt
         val median = sortedHistory[sortedHistory.size / 2]
         val p95Idx = (sortedHistory.size * 0.95).toInt().coerceIn(0, sortedHistory.size - 1)
         val rtt95 = sortedHistory[p95Idx]
 
         var jitterSum = 0.0
-        val historySnap = synchronized(rttHistory) { rttHistory.toList() }
         if (historySnap.size >= 2) {
             for (i in 1 until historySnap.size) {
                 jitterSum += abs(historySnap[i] - historySnap[i - 1])
@@ -832,19 +955,14 @@ class TelemetryMonitor(private val context: Context) {
         }
     }
 
-    private fun getBatteryLevel(): Int? {
+    private fun getBatteryStats(): Pair<Int?, Double?> {
         val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-        if (level == -1 || scale == -1) return null
-        return (level * 100 / scale.toFloat()).toInt()
-    }
-
-    private fun getBatteryTemperature(): Double? {
-        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val temp = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
-        if (temp == -1) return null
-        return temp / 10.0 // Extra temp returns in tenths of degree Celsius
+        val levelPct = if (level == -1 || scale <= 0) null else (level * 100 / scale.toFloat()).toInt()
+        val tempRaw = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
+        val tempC = if (tempRaw == -1) null else tempRaw / 10.0
+        return Pair(levelPct, tempC)
     }
 
     private fun getIPAddress(): String {

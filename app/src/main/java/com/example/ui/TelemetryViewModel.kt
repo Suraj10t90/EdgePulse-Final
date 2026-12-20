@@ -15,7 +15,9 @@ import com.example.telemetry.LiveTelemetryState
 import com.example.telemetry.TelemetryExporter
 import com.example.telemetry.TelemetryMonitor
 import com.example.telemetry.TelemetryLoggingService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -39,13 +41,16 @@ class TelemetryViewModel(
         "ASU", "IP Address", "CPU", "GPU", "Temp", "RAM", "Storage", "Battery"
     )
 
+    // Embedded HTTP Server and FRP Tunnel States & persistence
+    private val prefs = context.getSharedPreferences("edgepulse_prefs", Context.MODE_PRIVATE)
+
     private val _liveState = MutableStateFlow<LiveTelemetryState?>(null)
     val liveState: StateFlow<LiveTelemetryState?> = _liveState.asStateFlow()
 
     private val _isSessionLogging = MutableStateFlow(false)
     val isSessionLogging: StateFlow<Boolean> = _isSessionLogging.asStateFlow()
 
-    private val _loggingIntervalMs = MutableStateFlow(1000L) // Default 1s interval
+    private val _loggingIntervalMs = MutableStateFlow(prefs.getLong("logging_interval_ms", 1000L))
     val loggingIntervalMs: StateFlow<Long> = _loggingIntervalMs.asStateFlow()
 
     private val _sessionLogs = MutableStateFlow<List<TelemetryLog>>(emptyList())
@@ -53,9 +58,6 @@ class TelemetryViewModel(
 
     private val _selectedTab = MutableStateFlow("data") // "data", "log", "config"
     val selectedTab: StateFlow<String> = _selectedTab.asStateFlow()
-
-    // Embedded HTTP Server and FRP Tunnel States & persistence
-    private val prefs = context.getSharedPreferences("edgepulse_prefs", Context.MODE_PRIVATE)
 
     private val _deviceIdentifier = MutableStateFlow(prefs.getString("device_identifier", "Device-EdgePulse") ?: "Device-EdgePulse")
     val deviceIdentifier: StateFlow<String> = _deviceIdentifier.asStateFlow()
@@ -151,8 +153,14 @@ class TelemetryViewModel(
 
     private var monitoringJob: Job? = null
     private var sessionStartTime: Long = 0L
+    private val dbInsertChannel = Channel<TelemetryLog>(Channel.UNLIMITED)
 
     init {
+        viewModelScope.launch(Dispatchers.IO) {
+            for (logEntry in dbInsertChannel) {
+                runCatching { repository.insertLog(logEntry) }
+            }
+        }
         startLiveMonitoring()
     }
 
@@ -206,6 +214,7 @@ class TelemetryViewModel(
 
     fun setLoggingInterval(intervalMs: Long) {
         _loggingIntervalMs.value = intervalMs
+        prefs.edit().putLong("logging_interval_ms", intervalMs).apply()
         startLiveMonitoring()
     }
 
@@ -304,7 +313,7 @@ class TelemetryViewModel(
                 // Apply telemetry selection filter as data arrives
                 val filteredLog = filterTelemetryLog(state.current.copy(timestamp = currentTime), _selectedTelemetry.value)
                 val modifiedState = state.copy(current = filteredLog)
-                
+
                 _liveState.value = modifiedState
 
                 // Always append to our size-limited thread-safe log buffer for JSON endpoint rendering
@@ -315,13 +324,8 @@ class TelemetryViewModel(
 
                 if (_isSessionLogging.value) {
                     val logWithTimestamp = filteredLog.copy(timestamp = currentTime)
-                    
-                    // Insert to persistent database history
-                    val id = repository.insertLog(logWithTimestamp)
-                    val finalizedLog = logWithTimestamp.copy(id = id)
-                    
-                    // Add to ongoing session logs state
-                    _sessionLogs.value = _sessionLogs.value + finalizedLog
+                    _sessionLogs.value = _sessionLogs.value + logWithTimestamp
+                    dbInsertChannel.trySend(logWithTimestamp)
                 }
             }
         }
@@ -623,6 +627,7 @@ class TelemetryViewModel(
     override fun onCleared() {
         super.onCleared()
         monitoringJob?.cancel()
+        dbInsertChannel.close()
     }
 }
 

@@ -1830,6 +1830,21 @@ fun ConfigScreenPanel(
                     }
                 }
 
+                val hasUnsavedTargetChanges =
+                    ipInput.trim() != latencyTargetIp ||
+                    (portInput.toIntOrNull() ?: latencyTargetPort) != latencyTargetPort ||
+                    selectedTimeout != latencyTimeoutMs ||
+                    selectedMode != latencyProbeMode
+
+                if (hasUnsavedTargetChanges) {
+                    Text(
+                        text = "• Unsaved changes (Active: $latencyTargetIp:$latencyTargetPort • $latencyProbeMode). Tap SAVE & APPLY.",
+                        fontSize = 10.sp,
+                        color = OrangeBeam,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+
                 if (testResultBanner != null) {
                     val (isSuccess, msg) = testResultBanner!!
                     Box(
@@ -1860,7 +1875,10 @@ fun ConfigScreenPanel(
                                 if (rtt != null) {
                                     testResultBanner = Pair(true, "✓ ${String.format(Locale.US, "%.2f", rtt)} ms (Round-trip to $status)")
                                 } else {
-                                    testResultBanner = Pair(false, "✗ Failed: $status")
+                                    val hint = if (selectedMode == "TCP_SYN" && status.contains("Timeout", ignoreCase = true)) {
+                                        " — ensure firewall allows/responds on port $portInt or use ICMP."
+                                    } else ""
+                                    testResultBanner = Pair(false, "✗ Failed: $status$hint")
                                 }
                             }
                         },
