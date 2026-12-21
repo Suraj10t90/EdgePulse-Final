@@ -1,6 +1,0 @@
-{
-  "name": "EdgePulse",
-  "description": "Real-time network and hardware telemetry application, supporting deep logging and downloads (CSV, JSON, PDF).",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
